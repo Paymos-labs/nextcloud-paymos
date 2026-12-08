@@ -1,0 +1,48 @@
+.paymos-settings .paymos-field {
+    margin-bottom: 14px;
+    max-width: 560px;
+}
+
+.paymos-settings label {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 4px;
+}
+
+.paymos-settings input[type="text"],
+.paymos-settings input[type="password"],
+.paymos-settings input[type="url"],
+.paymos-settings input[type="number"] {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.paymos-settings .paymos-inline {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.paymos-settings .paymos-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    font-size: 11px;
+    border-radius: 999px;
+    background: var(--color-primary-element-light, #e8f3ff);
+    color: var(--color-main-text, #222);
+}
+
+.paymos-settings .paymos-hint {
+    display: block;
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--color-text-maxcontrast, #666);
+}
+
+.paymos-settings .paymos-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 16px;
+}
