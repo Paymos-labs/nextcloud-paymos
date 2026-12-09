@@ -15,6 +15,7 @@ use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\DataResponse;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\IRequest;
+use Psr\Log\LoggerInterface;
 use stdClass;
 
 /**
@@ -33,7 +34,8 @@ class WebhookController extends Controller
         private readonly ConfigService $configService,
         private readonly IEventDispatcher $eventDispatcher,
         private readonly ?Closure $rawBodyReader = null,
-        private readonly ?Closure $clock = null
+        private readonly ?Closure $clock = null,
+        private readonly ?LoggerInterface $logger = null
     ) {
         parent::__construct($appName, $request);
     }
@@ -44,7 +46,12 @@ class WebhookController extends Controller
     {
         $webhookSecret = $this->configService->getWebhookSecret();
         if ($webhookSecret === '') {
-            return new DataResponse(['error' => 'Webhook secret is not configured.'], Http::STATUS_UNAUTHORIZED);
+            $this->logger?->warning('Paymos webhook rejected: webhook verification is not configured', [
+                'app' => $this->appName,
+                'status' => Http::STATUS_UNAUTHORIZED,
+            ]);
+
+            return $this->invalidSignatureResponse();
         }
 
         // Read exact raw bytes prior to any JSON parsing.
@@ -55,7 +62,12 @@ class WebhookController extends Controller
         // Only accept the canonical X-Webhook-Signature header.
         $signatureHeader = trim($this->request->getHeader('X-Webhook-Signature'));
         if ($signatureHeader === '') {
-            return new DataResponse(['error' => 'Missing X-Webhook-Signature header.'], Http::STATUS_UNAUTHORIZED);
+            $this->logger?->warning('Paymos webhook rejected: missing X-Webhook-Signature header', [
+                'app' => $this->appName,
+                'status' => Http::STATUS_UNAUTHORIZED,
+            ]);
+
+            return $this->invalidSignatureResponse();
         }
 
         $tolerance = $this->configService->getWebhookTolerance();
@@ -66,17 +78,32 @@ class WebhookController extends Controller
         );
 
         if (!$verifier->verifyWebhook($rawBody, $signatureHeader, $tolerance, $now, $webhookSecret)) {
-            return new DataResponse(['error' => 'Invalid webhook signature.'], Http::STATUS_UNAUTHORIZED);
+            $this->logger?->warning('Paymos webhook rejected: invalid signature', [
+                'app' => $this->appName,
+                'status' => Http::STATUS_UNAUTHORIZED,
+            ]);
+
+            return $this->invalidSignatureResponse();
         }
 
         $asObject = json_decode($rawBody, false);
         if (json_last_error() !== JSON_ERROR_NONE || !($asObject instanceof stdClass)) {
-            return new DataResponse(['error' => 'Webhook payload must be a valid JSON object.'], Http::STATUS_BAD_REQUEST);
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_payload',
+                'Bad Request',
+                'Webhook payload must be a valid JSON object.'
+            );
         }
 
         $decoded = json_decode($rawBody, true);
         if (!is_array($decoded)) {
-            return new DataResponse(['error' => 'Webhook payload must be a valid JSON object.'], Http::STATUS_BAD_REQUEST);
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_payload',
+                'Bad Request',
+                'Webhook payload must be a valid JSON object.'
+            );
         }
 
         $eventId = is_string($decoded['event_id'] ?? null) ? trim($decoded['event_id']) : '';
@@ -94,7 +121,12 @@ class WebhookController extends Controller
             || $occurredAt < 0
             || !$hasObjectData
         ) {
-            return new DataResponse(['error' => 'Webhook payload is missing required Paymos event envelope fields.'], Http::STATUS_BAD_REQUEST);
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_webhook_envelope',
+                'Bad Request',
+                'Webhook payload is missing required Paymos event envelope fields.'
+            );
         }
 
         $event = new WebhookReceivedEvent(
@@ -113,5 +145,19 @@ class WebhookController extends Controller
             'event_id' => $eventId,
             'event_type' => $eventType,
         ], Http::STATUS_OK);
+    }
+
+    /**
+     * Uniform 401 response for unconfigured secret, missing header, and invalid signature
+     * so unauthenticated callers cannot probe server webhook secret configuration state.
+     */
+    private function invalidSignatureResponse(): DataResponse
+    {
+        return ProblemResponse::create(
+            Http::STATUS_UNAUTHORIZED,
+            'invalid_signature',
+            'Unauthorized',
+            'Invalid webhook signature.'
+        );
     }
 }

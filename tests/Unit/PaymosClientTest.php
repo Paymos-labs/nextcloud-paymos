@@ -129,13 +129,19 @@ namespace OCP\AppFramework {
 namespace OCP\AppFramework\Http {
     class DataResponse
     {
+        /** @var array<string, string> */
+        private array $headers;
+
         /**
          * @param array<string, mixed>|mixed $data
+         * @param array<string, string>      $headers
          */
         public function __construct(
             private readonly mixed $data = [],
-            private readonly int $status = 200
+            private readonly int $status = 200,
+            array $headers = []
         ) {
+            $this->headers = $headers;
         }
 
         public function getData(): mixed
@@ -146,6 +152,21 @@ namespace OCP\AppFramework\Http {
         public function getStatus(): int
         {
             return $this->status;
+        }
+
+        public function addHeader(string $name, string $value): self
+        {
+            $this->headers[$name] = $value;
+
+            return $this;
+        }
+
+        /**
+         * @return array<string, string>
+         */
+        public function getHeaders(): array
+        {
+            return $this->headers;
         }
     }
 
@@ -219,11 +240,23 @@ namespace OCP\AppFramework\Bootstrap {
     }
 }
 
+namespace Psr\Log {
+    interface LoggerInterface
+    {
+        /** @param array<string, mixed> $context */
+        public function warning(string|\Stringable $message, array $context = []): void;
+
+        /** @param array<string, mixed> $context */
+        public function error(string|\Stringable $message, array $context = []): void;
+    }
+}
+
 namespace {
     require_once __DIR__ . '/../../lib/AppInfo/Application.php';
     require_once __DIR__ . '/../../lib/Event/WebhookReceivedEvent.php';
     require_once __DIR__ . '/../../lib/Service/PaymosClient.php';
     require_once __DIR__ . '/../../lib/Service/ConfigService.php';
+    require_once __DIR__ . '/../../lib/Controller/ProblemResponse.php';
     require_once __DIR__ . '/../../lib/Controller/InvoiceController.php';
     require_once __DIR__ . '/../../lib/Controller/SettingsController.php';
     require_once __DIR__ . '/../../lib/Controller/WebhookController.php';
@@ -231,6 +264,7 @@ namespace {
 
     use OCA\PaymosPayments\AppInfo\Application;
     use OCA\PaymosPayments\Controller\InvoiceController;
+    use OCA\PaymosPayments\Controller\ProblemResponse;
     use OCA\PaymosPayments\Controller\SettingsController;
     use OCA\PaymosPayments\Controller\WebhookController;
     use OCA\PaymosPayments\Event\WebhookReceivedEvent;
@@ -240,6 +274,7 @@ namespace {
     use OCP\AppFramework\Bootstrap\IRegistrationContext;
     use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
     use OCP\AppFramework\Http\Attribute\PublicPage;
+    use OCP\AppFramework\Http\DataResponse;
     use OCP\EventDispatcher\Event;
     use OCP\EventDispatcher\IEventDispatcher;
     use OCP\IAppConfig;
@@ -249,6 +284,7 @@ namespace {
     use OCP\IUser;
     use OCP\IUserSession;
     use OCP\Util;
+    use Psr\Log\LoggerInterface;
 
     $passed = 0;
     $failed = 0;
@@ -277,6 +313,68 @@ namespace {
             assertTrue(false, "{$name} (expected {$expectedClass}, none thrown)");
         } catch (Throwable $e) {
             assertTrue($e instanceof $expectedClass, "{$name} (got " . get_class($e) . ': ' . $e->getMessage() . ')');
+        }
+    }
+
+    /**
+     * Assert canonical Paymos RFC 9457 Problem Details envelope, headers, absence of legacy
+     * `error` key, and absence of any forbidden/canary substrings in the serialized response.
+     *
+     * @param list<string> $forbiddenSubstrings
+     */
+    function assertProblemResponse(
+        DataResponse $response,
+        int $expectedStatus,
+        string $expectedCode,
+        string $name,
+        array $forbiddenSubstrings = [],
+        ?string $expectedTitle = null
+    ): void {
+        $headers = $response->getHeaders();
+        $data = $response->getData();
+        $encoded = json_encode($data, JSON_THROW_ON_ERROR);
+
+        $validShape = is_array($data)
+            && array_keys($data) === ['type', 'title', 'status', 'detail', 'code']
+            && !array_key_exists('error', $data)
+            && $data['type'] === ProblemResponse::TYPE_PREFIX . $expectedCode
+            && $data['code'] === $expectedCode
+            && $data['status'] === $expectedStatus
+            && is_string($data['title']) && $data['title'] !== ''
+            && is_string($data['detail']) && $data['detail'] !== ''
+            && ($expectedTitle === null || $data['title'] === $expectedTitle);
+
+        $validHeaders = ($headers['Content-Type'] ?? '') === ProblemResponse::CONTENT_TYPE
+            && ($headers['X-Content-Type-Options'] ?? '') === 'nosniff'
+            && ($headers['Cache-Control'] ?? '') === 'no-store';
+
+        $noLeaks = true;
+        foreach ($forbiddenSubstrings as $needle) {
+            if ($needle !== '' && str_contains($encoded, $needle)) {
+                $noLeaks = false;
+                break;
+            }
+        }
+
+        assertTrue(
+            $response->getStatus() === $expectedStatus && $validShape && $validHeaders && $noLeaks,
+            $name
+        );
+    }
+
+    final class FakeLogger implements LoggerInterface
+    {
+        /** @var list<array{level:string, message:string, context:array<string, mixed>}> */
+        public array $records = [];
+
+        public function warning(string|\Stringable $message, array $context = []): void
+        {
+            $this->records[] = ['level' => 'warning', 'message' => (string) $message, 'context' => $context];
+        }
+
+        public function error(string|\Stringable $message, array $context = []): void
+        {
+            $this->records[] = ['level' => 'error', 'message' => (string) $message, 'context' => $context];
         }
     }
 
@@ -403,8 +501,8 @@ namespace {
     echo "Running paymos_payments (Nextcloud 29-31) conformance & unit tests...\n";
 
     // 1. Product facts constants
-    assertTrue(PaymosClient::VERSION === '1.0.1', 'client version is 1.0.1');
-    assertTrue(PaymosClient::USER_AGENT === 'paymos-nextcloud/1.0.1', 'User-Agent is paymos-nextcloud/1.0.1');
+    assertTrue(PaymosClient::VERSION === '1.0.2', 'client version is 1.0.2');
+    assertTrue(PaymosClient::USER_AGENT === 'paymos-nextcloud/1.0.2', 'User-Agent is paymos-nextcloud/1.0.2');
     assertTrue(PaymosClient::DEFAULT_BASE_URL === 'https://api.paymos.io', 'single canonical base URL https://api.paymos.io');
     assertTrue(
         PaymosClient::SUPPORTED_ASSETS === ['USDT', 'USDC', 'USD1', 'DAI', 'XAUT'],
@@ -748,7 +846,7 @@ namespace {
     ]);
     assertTrue($captured['method'] === 'POST', 'createInvoice sends POST');
     assertTrue($captured['url'] === 'https://api.paymos.io/v1/invoices', 'createInvoice targets /v1/invoices');
-    assertTrue(($captured['headers']['User-Agent'] ?? '') === 'paymos-nextcloud/1.0.1', 'sends paymos-nextcloud/1.0.1 User-Agent');
+    assertTrue(($captured['headers']['User-Agent'] ?? '') === 'paymos-nextcloud/1.0.2', 'sends paymos-nextcloud/1.0.2 User-Agent');
     assertTrue(($captured['headers']['X-Request-Timestamp'] ?? '') === '1700000000', 'sends X-Request-Timestamp');
     assertTrue(
         str_starts_with($captured['headers']['Authorization'] ?? '', 'HMAC-SHA256 pk_test_nextcloud:'),
@@ -952,7 +1050,7 @@ namespace {
 
     $xpath = new DOMXPath($dom);
     assertTrue(trim((string) $xpath->evaluate('string(/info/id)')) === 'paymos_payments', 'info.xml id is paymos_payments');
-    assertTrue(trim((string) $xpath->evaluate('string(/info/version)')) === '1.0.1', 'info.xml version is 1.0.1');
+    assertTrue(trim((string) $xpath->evaluate('string(/info/version)')) === '1.0.2', 'info.xml version is 1.0.2');
     assertTrue(trim((string) $xpath->evaluate('string(/info/licence)')) === 'mit', 'info.xml licence is mit');
     assertTrue(trim((string) $xpath->evaluate('string(/info/namespace)')) === 'PaymosPayments', 'info.xml namespace is PaymosPayments');
     assertTrue(
@@ -1069,11 +1167,13 @@ namespace {
     assertFalse(str_contains($renderedHtml, 'whsec_super_secret_456'), 'templates/admin.php never renders webhook_secret plaintext');
     assertFalse(str_contains($renderedHtml, '<script>'), 'templates/admin.php HTML-escapes dynamic values');
 
-    // SettingsController enforces admin + rejects boolean fields with 400 (never TypeError 500)
+    // SettingsController enforces admin + rejects invalid settings with RFC 9457 ProblemDetails (never leaks exception messages)
     $adminUser = new FakeUser('nc-admin');
     $regularUser = new FakeUser('nc-member');
     $groups = new FakeGroupManager();
     $groups->admins = ['nc-admin'];
+    $canarySecret = 'secret_canary_sk_live_12345';
+    $canarySql = 'SQLSTATE[42P01] /var/www/nextcloud/config/config.php';
 
     $nonAdminSettingsCtrl = new SettingsController(
         Application::APP_ID,
@@ -1082,7 +1182,14 @@ namespace {
         new FakeUserSession($regularUser),
         $groups
     );
-    assertTrue($nonAdminSettingsCtrl->save()->getStatus() === 403, 'SettingsController rejects non-admin user with 403');
+    assertProblemResponse(
+        $nonAdminSettingsCtrl->save(),
+        403,
+        'admin_required',
+        'SettingsController rejects non-admin user with RFC 9457 403 admin_required',
+        [],
+        'Forbidden'
+    );
 
     $badTypeSettingsCtrl = new SettingsController(
         Application::APP_ID,
@@ -1091,9 +1198,49 @@ namespace {
         new FakeUserSession($adminUser),
         $groups
     );
-    assertTrue($badTypeSettingsCtrl->save()->getStatus() === 400, 'SettingsController rejects boolean/array settings with 400');
+    assertProblemResponse(
+        $badTypeSettingsCtrl->save(),
+        400,
+        'invalid_settings',
+        'SettingsController rejects boolean/array settings with RFC 9457 400 invalid_settings',
+        ['webhook_tolerance', 'api_key'],
+        'Bad Request'
+    );
 
-    // 11. WebhookController: raw-body verification, {} / {"0":"a"} data objects, attributes, fail-closed 401/400
+    $canaryConfigService = new class ($store, $canarySecret, $canarySql) extends ConfigService {
+        public function __construct(
+            IAppConfig $appConfig,
+            private readonly string $canarySecret,
+            private readonly string $canarySql
+        ) {
+            parent::__construct($appConfig);
+        }
+
+        public function saveSettings(array $input): void
+        {
+            throw new InvalidArgumentException("Internal failure: {$this->canarySecret} {$this->canarySql}");
+        }
+    };
+    $settingsLogger = new FakeLogger();
+    $canarySettingsCtrl = new SettingsController(
+        Application::APP_ID,
+        new FakeRequest(['base_url' => 'http://127.0.0.1/' . $canarySecret]),
+        $canaryConfigService,
+        new FakeUserSession($adminUser),
+        $groups,
+        $settingsLogger
+    );
+    assertProblemResponse(
+        $canarySettingsCtrl->save(),
+        400,
+        'invalid_settings',
+        'SettingsController never leaks InvalidArgumentException canary text in RFC 9457 400 response',
+        [$canarySecret, $canarySql, 'Internal failure'],
+        'Bad Request'
+    );
+    assertTrue(count($settingsLogger->records) === 1, 'SettingsController logs validation failure when optional logger is provided');
+
+    // 11. WebhookController: raw-body verification, {} / {"0":"a"} data objects, attributes, fail-closed RFC 9457 401/400
     $whReflection = new ReflectionMethod(WebhookController::class, 'receive');
     $whAttrNames = array_map(static fn (ReflectionAttribute $a): string => $a->getName(), $whReflection->getAttributes());
     assertTrue(in_array(PublicPage::class, $whAttrNames, true), 'WebhookController::receive has #[PublicPage]');
@@ -1128,7 +1275,35 @@ namespace {
     );
     assertTrue($emptyDataCtrl->receive()->getStatus() === 200, 'WebhookController accepts valid JSON object with empty data {}');
 
-    // Never accepts non-canonical header (constructed dynamically for grep hygiene)
+    // Unconfigured webhook secret, missing signature header, and invalid signature MUST all return the exact same
+    // uniform RFC 9457 401 invalid_signature response (zero config-presence oracle for unauthenticated callers)
+    $unconfiguredWhConfig = new ConfigService(new InMemoryAppConfig());
+    $whLogger = new FakeLogger();
+    $unconfiguredWhCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['X-Webhook-Signature' => $rawSig]),
+        $unconfiguredWhConfig,
+        $dispatcher,
+        static fn (): string => $rawSpacedBody,
+        static fn (): int => 1700000000,
+        $whLogger
+    );
+    $unconfiguredResp = $unconfiguredWhCtrl->receive();
+    assertProblemResponse(
+        $unconfiguredResp,
+        401,
+        'invalid_signature',
+        'WebhookController returns uniform RFC 9457 401 invalid_signature when secret is unset',
+        ['webhook_secret', 'not configured', 'IAppConfig', 'whsec_'],
+        'Unauthorized'
+    );
+    assertTrue(
+        count($whLogger->records) === 1
+        && str_contains($whLogger->records[0]['message'], 'not configured'),
+        'WebhookController logs server-side warning when webhook secret is unset'
+    );
+
+    // Never accepts non-canonical header (constructed dynamically for grep hygiene) -> uniform RFC 9457 401 invalid_signature
     $legacyHeaderName = 'X-' . 'Paymos-Signature';
     $dispatcher2 = new FakeEventDispatcher();
     $legacyHeaderWhCtrl = new WebhookController(
@@ -1137,12 +1312,73 @@ namespace {
         $whConfig,
         $dispatcher2,
         static fn (): string => $rawSpacedBody,
-        static fn (): int => 1700000000
+        static fn (): int => 1700000000,
+        $whLogger
     );
-    assertFalse($legacyHeaderWhCtrl->receive()->getStatus() === 200, 'WebhookController never accepts non-canonical signature header');
+    $missingSigResp = $legacyHeaderWhCtrl->receive();
+    assertProblemResponse(
+        $missingSigResp,
+        401,
+        'invalid_signature',
+        'WebhookController returns uniform RFC 9457 401 invalid_signature for missing/non-canonical signature header',
+        ['whsec_controller_secret', 'Missing'],
+        'Unauthorized'
+    );
     assertTrue($dispatcher2->dispatched === [], 'WebhookController does not dispatch on rejected header');
 
-    // JSON array payload -> 400
+    // Invalid signature -> uniform RFC 9457 401 invalid_signature (never leaks configured webhook secret)
+    $invalidSigWhCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['X-Webhook-Signature' => 't=1700000000,v1=' . str_repeat('a', 64)]),
+        $whConfig,
+        $dispatcher2,
+        static fn (): string => $rawSpacedBody,
+        static fn (): int => 1700000000,
+        $whLogger
+    );
+    $invalidSigResp = $invalidSigWhCtrl->receive();
+    assertProblemResponse(
+        $invalidSigResp,
+        401,
+        'invalid_signature',
+        'WebhookController returns RFC 9457 401 invalid_signature without leaking secret',
+        ['whsec_controller_secret'],
+        'Unauthorized'
+    );
+    assertTrue(
+        $unconfiguredResp->getStatus() === $invalidSigResp->getStatus()
+        && $unconfiguredResp->getData() === $invalidSigResp->getData()
+        && $unconfiguredResp->getHeaders() === $invalidSigResp->getHeaders(),
+        'WebhookController returns byte-identical 401 ProblemDetails for unconfigured secret and bad signature'
+    );
+    assertTrue(
+        $missingSigResp->getStatus() === $invalidSigResp->getStatus()
+        && $missingSigResp->getData() === $invalidSigResp->getData()
+        && $missingSigResp->getHeaders() === $invalidSigResp->getHeaders(),
+        'WebhookController returns byte-identical 401 ProblemDetails for missing signature and bad signature'
+    );
+
+    // Malformed JSON -> RFC 9457 400 invalid_payload
+    $malformedBody = '{not-valid-json';
+    $malformedSig = (new PaymosClient(webhookSecret: 'whsec_controller_secret'))->signWebhook($malformedBody, 1700000000);
+    $malformedWhCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['X-Webhook-Signature' => $malformedSig]),
+        $whConfig,
+        $dispatcher2,
+        static fn (): string => $malformedBody,
+        static fn (): int => 1700000000
+    );
+    assertProblemResponse(
+        $malformedWhCtrl->receive(),
+        400,
+        'invalid_payload',
+        'WebhookController rejects malformed JSON with RFC 9457 400 invalid_payload',
+        [],
+        'Bad Request'
+    );
+
+    // JSON array payload -> RFC 9457 400 invalid_payload
     $signedArrBody = '[1,2,3]';
     $signedArrSig = (new PaymosClient(webhookSecret: 'whsec_controller_secret'))->signWebhook($signedArrBody, 1700000000);
     $arrWhCtrl = new WebhookController(
@@ -1153,9 +1389,36 @@ namespace {
         static fn (): string => $signedArrBody,
         static fn (): int => 1700000000
     );
-    assertTrue($arrWhCtrl->receive()->getStatus() === 400, 'WebhookController rejects signed JSON array with 400');
+    assertProblemResponse(
+        $arrWhCtrl->receive(),
+        400,
+        'invalid_payload',
+        'WebhookController rejects signed JSON array with RFC 9457 400 invalid_payload',
+        [],
+        'Bad Request'
+    );
 
-    // 12. InvoiceController: lazy client creation, admin-only 403, strict validation 400, required refund external_order_id, 200/201 replay
+    // Missing required Paymos event envelope fields -> RFC 9457 400 invalid_webhook_envelope
+    $incompleteEnvelopeBody = '{"event_id":"evt_partial"}';
+    $incompleteEnvelopeSig = (new PaymosClient(webhookSecret: 'whsec_controller_secret'))->signWebhook($incompleteEnvelopeBody, 1700000000);
+    $incompleteWhCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['X-Webhook-Signature' => $incompleteEnvelopeSig]),
+        $whConfig,
+        $dispatcher2,
+        static fn (): string => $incompleteEnvelopeBody,
+        static fn (): int => 1700000000
+    );
+    assertProblemResponse(
+        $incompleteWhCtrl->receive(),
+        400,
+        'invalid_webhook_envelope',
+        'WebhookController rejects incomplete event envelope with RFC 9457 400 invalid_webhook_envelope',
+        [],
+        'Bad Request'
+    );
+
+    // 12. InvoiceController: lazy client creation, admin-only RFC 9457 403, strict validation RFC 9457 400, canary non-leakage, upstream errors, 200/201 replay
     $factoryCalls = 0;
     $countingFactory = static function () use (&$factoryCalls, $client): PaymosClient {
         $factoryCalls++;
@@ -1171,14 +1434,14 @@ namespace {
         $groups,
         $countingFactory
     );
-    assertTrue($nonAdminInvCtrl->create()->getStatus() === 403, 'InvoiceController::create rejects non-admin with 403');
-    assertTrue($nonAdminInvCtrl->index()->getStatus() === 403, 'InvoiceController::index rejects non-admin with 403');
-    assertTrue($nonAdminInvCtrl->show('inv_fiat_001')->getStatus() === 403, 'InvoiceController::show rejects non-admin with 403');
-    assertTrue($nonAdminInvCtrl->cancel('inv_fiat_001')->getStatus() === 403, 'InvoiceController::cancel rejects non-admin with 403');
-    assertTrue($nonAdminInvCtrl->refund()->getStatus() === 403, 'InvoiceController::refund rejects non-admin with 403');
+    assertProblemResponse($nonAdminInvCtrl->create(), 403, 'admin_required', 'InvoiceController::create rejects non-admin with RFC 9457 403', [], 'Forbidden');
+    assertProblemResponse($nonAdminInvCtrl->index(), 403, 'admin_required', 'InvoiceController::index rejects non-admin with RFC 9457 403', [], 'Forbidden');
+    assertProblemResponse($nonAdminInvCtrl->show('inv_fiat_001'), 403, 'admin_required', 'InvoiceController::show rejects non-admin with RFC 9457 403', [], 'Forbidden');
+    assertProblemResponse($nonAdminInvCtrl->cancel('inv_fiat_001'), 403, 'admin_required', 'InvoiceController::cancel rejects non-admin with RFC 9457 403', [], 'Forbidden');
+    assertProblemResponse($nonAdminInvCtrl->refund(), 403, 'admin_required', 'InvoiceController::refund rejects non-admin with RFC 9457 403', [], 'Forbidden');
     assertTrue($factoryCalls === 0, 'InvoiceController never constructs PaymosClient before guardAdmin()');
 
-    // Boolean/non-scalar inputs return HTTP 400 (never 500 TypeError)
+    // Boolean/non-scalar inputs return RFC 9457 HTTP 400 (never 500 TypeError and never leak raw message)
     $badCreateCtrl = new InvoiceController(
         Application::APP_ID,
         new FakeRequest(['amount' => true, 'currency' => 'USD', 'external_order_id' => 'ord-bad']),
@@ -1187,7 +1450,14 @@ namespace {
         $groups,
         $countingFactory
     );
-    assertTrue($badCreateCtrl->create()->getStatus() === 400, 'InvoiceController::create returns 400 on boolean amount');
+    assertProblemResponse(
+        $badCreateCtrl->create(),
+        400,
+        'invalid_invoice_request',
+        'InvoiceController::create returns RFC 9457 400 on boolean amount',
+        ['Invalid Paymos decimal amount'],
+        'Bad Request'
+    );
 
     $badProductsCtrl = new InvoiceController(
         Application::APP_ID,
@@ -1197,9 +1467,132 @@ namespace {
         $groups,
         $countingFactory
     );
-    assertTrue($badProductsCtrl->create()->getStatus() === 400, 'InvoiceController::create returns 400 on boolean products');
+    assertProblemResponse(
+        $badProductsCtrl->create(),
+        400,
+        'invalid_invoice_request',
+        'InvoiceController::create returns RFC 9457 400 on boolean products',
+        ['products must be a list'],
+        'Bad Request'
+    );
 
-    // Refund missing/blank external_order_id -> HTTP 400
+    // InvalidArgumentException canary non-leakage on EVERY InvoiceController action
+    $invalidCanaryFactory = static function () use ($canarySecret, $canarySql): PaymosClient {
+        throw new InvalidArgumentException("Sensitive validation detail: {$canarySecret} {$canarySql}");
+    };
+    $invLogger = new FakeLogger();
+    $invalidCanaryCtrl = new InvoiceController(
+        Application::APP_ID,
+        new FakeRequest([
+            'amount' => '10.00',
+            'currency' => 'USD',
+            'external_order_id' => 'ord-canary',
+            'reason' => 'duplicate order',
+            'invoice_id' => 'inv_ctrl_1',
+            'mode' => 'full',
+        ]),
+        $configService,
+        new FakeUserSession($adminUser),
+        $groups,
+        $invalidCanaryFactory,
+        $invLogger
+    );
+    assertProblemResponse(
+        $invalidCanaryCtrl->create(),
+        400,
+        'invalid_invoice_request',
+        'InvoiceController::create never leaks InvalidArgumentException canary text',
+        [$canarySecret, $canarySql, 'Sensitive validation detail'],
+        'Bad Request'
+    );
+    assertProblemResponse(
+        $invalidCanaryCtrl->index(),
+        400,
+        'invalid_filter',
+        'InvoiceController::index never leaks InvalidArgumentException canary text',
+        [$canarySecret, $canarySql, 'Sensitive validation detail'],
+        'Bad Request'
+    );
+    assertProblemResponse(
+        $invalidCanaryCtrl->show('inv_ctrl_1'),
+        400,
+        'invalid_invoice_id',
+        'InvoiceController::show never leaks InvalidArgumentException canary text',
+        [$canarySecret, $canarySql, 'Sensitive validation detail'],
+        'Bad Request'
+    );
+    assertProblemResponse(
+        $invalidCanaryCtrl->cancel('inv_ctrl_1'),
+        400,
+        'invalid_cancel_request',
+        'InvoiceController::cancel never leaks InvalidArgumentException canary text',
+        [$canarySecret, $canarySql, 'Sensitive validation detail'],
+        'Bad Request'
+    );
+    assertProblemResponse(
+        $invalidCanaryCtrl->refund(),
+        400,
+        'invalid_refund_request',
+        'InvoiceController::refund never leaks InvalidArgumentException canary text',
+        [$canarySecret, $canarySql, 'Sensitive validation detail'],
+        'Bad Request'
+    );
+
+    // Also test direct PaymosClient validation leaks (e.g. invalid currency/amount echoing caller input)
+    $badCurrencyCtrl = new InvoiceController(
+        Application::APP_ID,
+        new FakeRequest(['amount' => '10.00', 'currency' => $canarySecret, 'external_order_id' => 'ord-curr']),
+        $configService,
+        new FakeUserSession($adminUser),
+        $groups,
+        $countingFactory
+    );
+    assertProblemResponse(
+        $badCurrencyCtrl->create(),
+        400,
+        'invalid_invoice_request',
+        'InvoiceController::create does not echo invalid currency canary from PaymosClient exception',
+        [$canarySecret, 'Invalid Paymos currency code'],
+        'Bad Request'
+    );
+
+    // Filter validation, show invalid ID, cancel missing reason -> RFC 9457 400
+    $badFilterCtrl = new InvoiceController(
+        Application::APP_ID,
+        new FakeRequest(['limit' => true]),
+        $configService,
+        new FakeUserSession($adminUser),
+        $groups,
+        $countingFactory
+    );
+    assertProblemResponse(
+        $badFilterCtrl->index(),
+        400,
+        'invalid_filter',
+        'InvoiceController::index returns RFC 9457 400 invalid_filter on invalid limit',
+        ['limit must be an integer'],
+        'Bad Request'
+    );
+
+    assertProblemResponse(
+        $badFilterCtrl->show('../etc/passwd'),
+        400,
+        'invalid_invoice_id',
+        'InvoiceController::show returns RFC 9457 400 invalid_invoice_id on traversal ID',
+        ['../etc/passwd', 'Invalid Paymos invoiceId'],
+        'Bad Request'
+    );
+
+    assertProblemResponse(
+        $badFilterCtrl->cancel('inv_ctrl_1'),
+        400,
+        'invalid_cancel_request',
+        'InvoiceController::cancel returns RFC 9457 400 invalid_cancel_request when reason is missing',
+        ['UTF-16'],
+        'Bad Request'
+    );
+
+    // Refund missing/blank external_order_id -> RFC 9457 HTTP 400
     $missingRefundOrderCtrl = new InvoiceController(
         Application::APP_ID,
         new FakeRequest(['invoice_id' => 'inv_ctrl_1', 'mode' => 'full']),
@@ -1208,7 +1601,14 @@ namespace {
         $groups,
         $countingFactory
     );
-    assertTrue($missingRefundOrderCtrl->refund()->getStatus() === 400, 'InvoiceController::refund returns 400 when external_order_id is missing');
+    assertProblemResponse(
+        $missingRefundOrderCtrl->refund(),
+        400,
+        'invalid_refund_request',
+        'InvoiceController::refund returns RFC 9457 400 when external_order_id is missing',
+        ['Refund requires string'],
+        'Bad Request'
+    );
 
     $blankRefundOrderCtrl = new InvoiceController(
         Application::APP_ID,
@@ -1218,7 +1618,111 @@ namespace {
         $groups,
         $countingFactory
     );
-    assertTrue($blankRefundOrderCtrl->refund()->getStatus() === 400, 'InvoiceController::refund returns 400 when external_order_id is blank');
+    assertProblemResponse(
+        $blankRefundOrderCtrl->refund(),
+        400,
+        'invalid_refund_request',
+        'InvoiceController::refund returns RFC 9457 400 when external_order_id is blank',
+        ['UTF-16'],
+        'Bad Request'
+    );
+
+    // RuntimeException / upstream error canary non-leakage (4xx status preserved, 0/non-HTTP mapped to 502)
+    $upstream422Client = new PaymosClient(
+        'pk_test_nextcloud',
+        'sk_test_nextcloud',
+        'prj_nc_1',
+        'whsec_test_secret',
+        PaymosClient::DEFAULT_BASE_URL,
+        15,
+        static fn (): array => [
+            'status' => 422,
+            'body' => json_encode(['detail' => "Upstream secret leak {$canarySecret} {$canarySql}"], JSON_THROW_ON_ERROR),
+        ],
+        static fn (): int => 1700000000
+    );
+    $upstream422Ctrl = new InvoiceController(
+        Application::APP_ID,
+        new FakeRequest([
+            'amount' => '10.00',
+            'currency' => 'USD',
+            'external_order_id' => 'ord-up-422',
+            'reason' => 'duplicate',
+            'invoice_id' => 'inv_ctrl_1',
+            'mode' => 'full',
+        ]),
+        $configService,
+        new FakeUserSession($adminUser),
+        $groups,
+        static fn (): PaymosClient => $upstream422Client,
+        $invLogger
+    );
+    assertProblemResponse(
+        $upstream422Ctrl->create(),
+        422,
+        'upstream_request_failed',
+        'InvoiceController::create maps upstream 422 to RFC 9457 without leaking detail canary',
+        [$canarySecret, $canarySql, 'Upstream secret leak'],
+        'Unprocessable Entity'
+    );
+    assertProblemResponse(
+        $upstream422Ctrl->index(),
+        422,
+        'upstream_request_failed',
+        'InvoiceController::index maps upstream 422 to RFC 9457 without leaking detail canary',
+        [$canarySecret, $canarySql, 'Upstream secret leak'],
+        'Unprocessable Entity'
+    );
+    assertProblemResponse(
+        $upstream422Ctrl->show('inv_ctrl_1'),
+        422,
+        'upstream_request_failed',
+        'InvoiceController::show maps upstream 422 to RFC 9457 without leaking detail canary',
+        [$canarySecret, $canarySql, 'Upstream secret leak'],
+        'Unprocessable Entity'
+    );
+    assertProblemResponse(
+        $upstream422Ctrl->cancel('inv_ctrl_1'),
+        422,
+        'upstream_request_failed',
+        'InvoiceController::cancel maps upstream 422 to RFC 9457 without leaking detail canary',
+        [$canarySecret, $canarySql, 'Upstream secret leak'],
+        'Unprocessable Entity'
+    );
+    assertProblemResponse(
+        $upstream422Ctrl->refund(),
+        422,
+        'upstream_request_failed',
+        'InvoiceController::refund maps upstream 422 to RFC 9457 without leaking detail canary',
+        [$canarySecret, $canarySql, 'Upstream secret leak'],
+        'Unprocessable Entity'
+    );
+
+    $runtimeCanaryCtrl = new InvoiceController(
+        Application::APP_ID,
+        new FakeRequest(['amount' => '10.00', 'currency' => 'USD', 'external_order_id' => 'ord-502']),
+        $configService,
+        new FakeUserSession($adminUser),
+        $groups,
+        static function () use ($canarySecret, $canarySql): PaymosClient {
+            throw new RuntimeException("cURL error 28: {$canarySecret} {$canarySql}", 0);
+        },
+        $invLogger
+    );
+    assertProblemResponse(
+        $runtimeCanaryCtrl->create(),
+        502,
+        'upstream_request_failed',
+        'InvoiceController maps RuntimeException with code 0 to RFC 9457 502 Bad Gateway without leaking canary',
+        [$canarySecret, $canarySql, 'cURL error 28'],
+        'Bad Gateway'
+    );
+    assertTrue(count($invLogger->records) === 11, 'InvoiceController logs safe server-side failure metadata via optional LoggerInterface');
+
+    // Admin JS consumes RFC 9457 detail/title and does not depend on legacy .error
+    $adminJs = (string) file_get_contents(__DIR__ . '/../../js/admin-settings.js');
+    assertTrue(str_contains($adminJs, 'result.data.detail'), 'js/admin-settings.js reads RFC 9457 detail field');
+    assertFalse(str_contains($adminJs, 'result.data.error'), 'js/admin-settings.js does not rely on legacy result.data.error');
 
     // Refund HTTP 201 (new) and HTTP 200 (idempotent replay) preserved accurately
     $mockResponse = [

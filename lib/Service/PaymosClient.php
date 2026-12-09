@@ -21,9 +21,9 @@ use stdClass;
  */
 final class PaymosClient
 {
-    public const VERSION = '1.0.1';
+    public const VERSION = '1.0.2';
 
-    public const USER_AGENT = 'paymos-nextcloud/1.0.1';
+    public const USER_AGENT = 'paymos-nextcloud/1.0.2';
 
     public const DEFAULT_BASE_URL = 'https://api.paymos.io';
 

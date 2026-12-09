@@ -12,6 +12,7 @@ use OCP\AppFramework\Http\DataResponse;
 use OCP\IGroupManager;
 use OCP\IRequest;
 use OCP\IUserSession;
+use Psr\Log\LoggerInterface;
 
 /**
  * Admin-only Nextcloud controller for persisting Paymos Crypto Payments configuration.
@@ -23,7 +24,8 @@ class SettingsController extends Controller
         IRequest $request,
         private readonly ConfigService $configService,
         private readonly IUserSession $userSession,
-        private readonly IGroupManager $groupManager
+        private readonly IGroupManager $groupManager,
+        private readonly ?LoggerInterface $logger = null
     ) {
         parent::__construct($appName, $request);
     }
@@ -35,7 +37,7 @@ class SettingsController extends Controller
     {
         $user = $this->userSession->getUser();
         if ($user === null || !$this->groupManager->isAdmin($user->getUID())) {
-            return new DataResponse(['error' => 'Administrator privileges are required.'], Http::STATUS_FORBIDDEN);
+            return ProblemResponse::forbiddenAdmin();
         }
 
         $input = [];
@@ -58,7 +60,19 @@ class SettingsController extends Controller
         try {
             $this->configService->saveSettings($input);
         } catch (InvalidArgumentException $e) {
-            return new DataResponse(['error' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+            $this->logger?->warning('Paymos settings validation failed', [
+                'app' => $this->appName,
+                'status' => Http::STATUS_BAD_REQUEST,
+                'exception_class' => $e::class,
+                'exception_code' => $e->getCode(),
+            ]);
+
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_settings',
+                'Bad Request',
+                'Invalid Paymos settings provided.'
+            );
         }
 
         return new DataResponse($this->configService->getPublicSettings(), Http::STATUS_OK);

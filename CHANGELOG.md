@@ -2,6 +2,12 @@
 
 All notable changes to `paymos_payments` (Paymos Crypto Payments for Nextcloud) are documented in this file.
 
+## 1.0.2
+
+- Standardized all HTTP error responses across `InvoiceController`, `SettingsController`, and `WebhookController` to canonical Paymos RFC 9457 Problem Details (`application/problem+json; charset=utf-8` with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`) via shared `OCA\PaymosPayments\Controller\ProblemResponse`.
+- Eliminated raw exception message propagation from HTTP error responses in favor of static caller-safe `detail` strings and stable snake_case error codes (`invalid_invoice_request`, `invalid_filter`, `invalid_invoice_id`, `invalid_cancel_request`, `invalid_refund_request`, `admin_required`, `upstream_request_failed`, `invalid_settings`, `invalid_signature`, `invalid_payload`, `invalid_webhook_envelope`), returning uniform `401 invalid_signature` on unconfigured webhook secrets, missing signature headers, and invalid signatures while logging details server-side via optional `Psr\Log\LoggerInterface`.
+- Updated `js/admin-settings.js` to read RFC 9457 `detail`/`title` error fields and expanded the unit and conformance test suite with full RFC 9457 and canary non-leakage assertions.
+
 ## 1.0.1
 
 - Added official Paymos product screenshots and video walkthrough references to `appinfo/info.xml` for Nextcloud App Store publishing with official Nextcloud code-signing certificate.

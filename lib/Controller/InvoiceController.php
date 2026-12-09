@@ -14,7 +14,9 @@ use OCP\AppFramework\Http\DataResponse;
 use OCP\IGroupManager;
 use OCP\IRequest;
 use OCP\IUserSession;
+use Psr\Log\LoggerInterface;
 use RuntimeException;
+use Throwable;
 
 /**
  * Admin-only Nextcloud controller exposing Paymos invoice and refund operations.
@@ -32,7 +34,8 @@ class InvoiceController extends Controller
         private readonly ConfigService $configService,
         private readonly IUserSession $userSession,
         private readonly IGroupManager $groupManager,
-        private readonly ?Closure $clientFactory = null
+        private readonly ?Closure $clientFactory = null,
+        private readonly ?LoggerInterface $logger = null
     ) {
         parent::__construct($appName, $request);
     }
@@ -78,9 +81,16 @@ class InvoiceController extends Controller
 
             return new DataResponse($invoice, $status);
         } catch (InvalidArgumentException $e) {
-            return new DataResponse(['error' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+            $this->logFailure('invoice.create', $e, Http::STATUS_BAD_REQUEST);
+
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_invoice_request',
+                'Bad Request',
+                'Invalid invoice request parameters.'
+            );
         } catch (RuntimeException $e) {
-            return $this->upstreamErrorResponse($e);
+            return $this->upstreamErrorResponse($e, 'invoice.create');
         }
     }
 
@@ -107,9 +117,16 @@ class InvoiceController extends Controller
 
             return new DataResponse($result, Http::STATUS_OK);
         } catch (InvalidArgumentException $e) {
-            return new DataResponse(['error' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+            $this->logFailure('invoice.index', $e, Http::STATUS_BAD_REQUEST);
+
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_filter',
+                'Bad Request',
+                'Invalid invoice list filter parameters.'
+            );
         } catch (RuntimeException $e) {
-            return $this->upstreamErrorResponse($e);
+            return $this->upstreamErrorResponse($e, 'invoice.index');
         }
     }
 
@@ -128,9 +145,16 @@ class InvoiceController extends Controller
 
             return new DataResponse($invoice, Http::STATUS_OK);
         } catch (InvalidArgumentException $e) {
-            return new DataResponse(['error' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+            $this->logFailure('invoice.show', $e, Http::STATUS_BAD_REQUEST);
+
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_invoice_id',
+                'Bad Request',
+                'Invalid invoice identifier.'
+            );
         } catch (RuntimeException $e) {
-            return $this->upstreamErrorResponse($e);
+            return $this->upstreamErrorResponse($e, 'invoice.show');
         }
     }
 
@@ -154,9 +178,16 @@ class InvoiceController extends Controller
 
             return new DataResponse($cancelled, Http::STATUS_OK);
         } catch (InvalidArgumentException $e) {
-            return new DataResponse(['error' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+            $this->logFailure('invoice.cancel', $e, Http::STATUS_BAD_REQUEST);
+
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_cancel_request',
+                'Bad Request',
+                'Invalid invoice cancellation request.'
+            );
         } catch (RuntimeException $e) {
-            return $this->upstreamErrorResponse($e);
+            return $this->upstreamErrorResponse($e, 'invoice.cancel');
         }
     }
 
@@ -189,9 +220,16 @@ class InvoiceController extends Controller
 
             return new DataResponse($refund, $status);
         } catch (InvalidArgumentException $e) {
-            return new DataResponse(['error' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+            $this->logFailure('invoice.refund', $e, Http::STATUS_BAD_REQUEST);
+
+            return ProblemResponse::create(
+                Http::STATUS_BAD_REQUEST,
+                'invalid_refund_request',
+                'Bad Request',
+                'Invalid refund request parameters.'
+            );
         } catch (RuntimeException $e) {
-            return $this->upstreamErrorResponse($e);
+            return $this->upstreamErrorResponse($e, 'invoice.refund');
         }
     }
 
@@ -199,7 +237,7 @@ class InvoiceController extends Controller
     {
         $user = $this->userSession->getUser();
         if ($user === null || !$this->groupManager->isAdmin($user->getUID())) {
-            return new DataResponse(['error' => 'Administrator privileges are required.'], Http::STATUS_FORBIDDEN);
+            return ProblemResponse::forbiddenAdmin();
         }
 
         return null;
@@ -217,11 +255,28 @@ class InvoiceController extends Controller
         return $this->configService->createClient();
     }
 
-    private function upstreamErrorResponse(RuntimeException $e): DataResponse
+    private function upstreamErrorResponse(RuntimeException $e, string $action): DataResponse
     {
         $code = $e->getCode();
         $status = ($code >= 400 && $code <= 599) ? $code : Http::STATUS_BAD_GATEWAY;
+        $this->logFailure($action, $e, $status);
 
-        return new DataResponse(['error' => $e->getMessage()], $status);
+        return ProblemResponse::create(
+            $status,
+            'upstream_request_failed',
+            ProblemResponse::titleForStatus($status),
+            'The upstream Paymos API request failed.'
+        );
+    }
+
+    private function logFailure(string $action, Throwable $e, int $status): void
+    {
+        $this->logger?->warning('Paymos controller request failed', [
+            'app' => $this->appName,
+            'action' => $action,
+            'status' => $status,
+            'exception_class' => $e::class,
+            'exception_code' => $e->getCode(),
+        ]);
     }
 }

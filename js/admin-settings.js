@@ -66,7 +66,7 @@
 
             var headers = {
                 'Content-Type': 'application/json',
-                'Accept': 'application/json'
+                'Accept': 'application/json, application/problem+json'
             };
             var requestToken =
                 (window.OC && window.OC.requestToken) ||
@@ -99,7 +99,7 @@
                     if (!result.ok) {
                         if (statusEl) {
                             statusEl.textContent =
-                                (result.data && result.data.error) ||
+                                (result.data && (result.data.detail || result.data.title)) ||
                                 'Failed to save settings (HTTP ' + result.status + ').';
                         }
                         return;

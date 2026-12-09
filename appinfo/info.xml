@@ -24,7 +24,7 @@ Learn more in the [Paymos Overview](https://paymos.io/docs/overview), [Webhook D
 - [Paymos Overview](https://www.youtube.com/watch?v=SU3B0VGn7ng)
 - [Merchant API Quickstart (HMAC signing & webhooks)](https://www.youtube.com/watch?v=aHQfHszuRBo)
 - [Refunds, Overpaid & Underpaid Handling](https://www.youtube.com/watch?v=_zjv4i6DSo8)]]></description>
-    <version>1.0.1</version>
+    <version>1.0.2</version>
     <licence>mit</licence>
     <author homepage="https://paymos.io" mail="support@paymos.io">Paymos Labs</author>
     <namespace>PaymosPayments</namespace>

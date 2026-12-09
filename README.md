@@ -54,6 +54,20 @@ All merchant operations under `/apps/paymos_payments/v1/*` require Nextcloud adm
 | `POST` | `/apps/paymos_payments/settings` | `settings#save` | Local `OCP\IAppConfig` |
 | `POST` | `/apps/paymos_payments/webhook` | `webhook#receive` | Public signed Paymos webhook |
 
+### Error Responses (RFC 9457)
+
+All error responses from `paymos_payments` endpoints return canonical Paymos RFC 9457 Problem Details with `Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`. Raw exception messages, internal paths, and secrets are never echoed in HTTP error bodies:
+
+```json
+{
+  "type": "https://paymos.io/docs/errors/codes#invalid_invoice_request",
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "Invalid invoice request parameters.",
+  "code": "invalid_invoice_request"
+}
+```
+
 ## Subscribing to Verified Webhooks in Another Nextcloud App
 
 Register a listener for `OCA\PaymosPayments\Event\WebhookReceivedEvent` in your app's `Application::register()`:
