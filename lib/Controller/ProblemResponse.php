@@ -64,6 +64,7 @@ final class ProblemResponse
             404 => 'Not Found',
             405 => 'Method Not Allowed',
             409 => 'Conflict',
+            413 => 'Payload Too Large',
             422 => 'Unprocessable Entity',
             429 => 'Too Many Requests',
             500 => 'Internal Server Error',

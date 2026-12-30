@@ -31,6 +31,9 @@ final class PaymosClient
 
     public const MAX_WEBHOOK_TOLERANCE = 86400;
 
+    /** Maximum accepted incoming webhook body size (256 KiB). */
+    public const MAX_WEBHOOK_BODY_BYTES = 262144;
+
     private const MAX_INT32 = 2147483647;
 
     /**
@@ -145,6 +148,86 @@ final class PaymosClient
     public function hasWebhookSecret(): bool
     {
         return $this->webhookSecret !== '';
+    }
+
+    /**
+     * Infer expected is_test flag from a Paymos API key prefix (pk_live_/rk_live_ -> false, pk_test_/rk_test_ -> true).
+     */
+    public static function inferApiKeyIsTest(?string $apiKey): ?bool
+    {
+        if (!is_string($apiKey)) {
+            return null;
+        }
+        $trimmed = trim($apiKey);
+        if (str_starts_with($trimmed, 'pk_live_') || str_starts_with($trimmed, 'rk_live_')) {
+            return false;
+        }
+        if (str_starts_with($trimmed, 'pk_test_') || str_starts_with($trimmed, 'rk_test_')) {
+            return true;
+        }
+
+        return null;
+    }
+
+    /**
+     * Infer expected is_test flag from an explicit webhook signing secret prefix (whsec_live_ -> false, whsec_test_ -> true).
+     */
+    public static function inferWebhookSecretIsTest(?string $secret): ?bool
+    {
+        if (!is_string($secret)) {
+            return null;
+        }
+        $trimmed = trim($secret);
+        if (str_starts_with($trimmed, 'whsec_live_')) {
+            return false;
+        }
+        if (str_starts_with($trimmed, 'whsec_test_')) {
+            return true;
+        }
+
+        return null;
+    }
+
+    /**
+     * Return true when configured api_key and explicit whsec_live_/whsec_test_ webhook_secret
+     * target conflicting Paymos environments.
+     */
+    public static function hasWebhookEnvironmentConflict(?string $apiKey, ?string $webhookSecret): bool
+    {
+        $apiKeyIsTest = self::inferApiKeyIsTest($apiKey);
+        $webhookSecretIsTest = self::inferWebhookSecretIsTest($webhookSecret);
+
+        return $apiKeyIsTest !== null
+            && $webhookSecretIsTest !== null
+            && $apiKeyIsTest !== $webhookSecretIsTest;
+    }
+
+    /**
+     * Validate webhook environment parity across configured apiKey, webhookSecret prefix,
+     * and strict boolean data.is_test.
+     *
+     * @param array<string, mixed> $payload
+     */
+    public static function isWebhookEnvironmentValid(
+        array $payload,
+        ?string $apiKey,
+        ?string $webhookSecret
+    ): bool {
+        if (self::hasWebhookEnvironmentConflict($apiKey, $webhookSecret)) {
+            return false;
+        }
+
+        $expectedIsTest = self::inferApiKeyIsTest($apiKey) ?? self::inferWebhookSecretIsTest($webhookSecret);
+        if ($expectedIsTest === null) {
+            return true;
+        }
+
+        $data = $payload['data'] ?? null;
+
+        return is_array($data)
+            && array_key_exists('is_test', $data)
+            && is_bool($data['is_test'])
+            && $data['is_test'] === $expectedIsTest;
     }
 
     public function getLastStatusCode(): int

@@ -153,6 +153,21 @@ class ConfigService
             $writes[self::KEY_WEBHOOK_TOLERANCE] = ['value' => (string) $tolerance, 'sensitive' => false];
         }
 
+        // Atomically enforce api_key vs whsec_live_/whsec_test_ environment prefix parity before mutating config.
+        $effectiveApiKey = array_key_exists(self::KEY_API_KEY, $writes)
+            ? $writes[self::KEY_API_KEY]['value']
+            : $this->getApiKey();
+        if (in_array(self::KEY_WEBHOOK_SECRET, $deletes, true)) {
+            $effectiveWebhookSecret = '';
+        } elseif (array_key_exists(self::KEY_WEBHOOK_SECRET, $writes)) {
+            $effectiveWebhookSecret = $writes[self::KEY_WEBHOOK_SECRET]['value'];
+        } else {
+            $effectiveWebhookSecret = $this->getWebhookSecret();
+        }
+        if (PaymosClient::hasWebhookEnvironmentConflict($effectiveApiKey, $effectiveWebhookSecret)) {
+            throw new InvalidArgumentException('webhook_secret environment prefix conflicts with api_key environment.');
+        }
+
         foreach ($deletes as $key) {
             $this->appConfig->deleteKey(Application::APP_ID, $key);
         }

@@ -1766,6 +1766,171 @@ namespace {
         'Application::register registers PaymosClient as non-shared ($shared = false)'
     );
 
+    // 14. Wave 10 (R10-A4-07 / PC-05): ProblemResponse 413 title, bounded webhook body read before secret check,
+    // ConfigService atomic prefix parity, and WebhookController strict boolean data.is_test parity
+    assertTrue(ProblemResponse::titleForStatus(413) === 'Payload Too Large', 'ProblemResponse::titleForStatus maps 413 to Payload Too Large');
+
+    // Bounded stream reader enforces exact 256 KiB cap
+    $tmpStreamFile = tempnam(sys_get_temp_dir(), 'paymos_nc_stream_');
+    assertTrue(is_string($tmpStreamFile), 'temp stream file created');
+    try {
+        file_put_contents($tmpStreamFile, str_repeat('A', WebhookController::MAX_BODY_BYTES));
+        assertTrue(
+            strlen((string) WebhookController::readBoundedStream($tmpStreamFile, WebhookController::MAX_BODY_BYTES)) === WebhookController::MAX_BODY_BYTES,
+            'WebhookController::readBoundedStream accepts exact 256 KiB body'
+        );
+        file_put_contents($tmpStreamFile, str_repeat('A', WebhookController::MAX_BODY_BYTES + 1));
+        assertTrue(
+            WebhookController::readBoundedStream($tmpStreamFile, WebhookController::MAX_BODY_BYTES) === null,
+            'WebhookController::readBoundedStream returns null above 256 KiB'
+        );
+    } finally {
+        @unlink($tmpStreamFile);
+    }
+
+    // Oversized body (> 256 KiB) returns literal HTTP 413 payload_too_large EVEN when webhook_secret is unconfigured (zero oracle + DoS cap)
+    $oversizedRawBody = str_repeat('x', WebhookController::MAX_BODY_BYTES + 1);
+    $unconfiguredOversizedCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['X-Webhook-Signature' => 't=1700000000,v1=' . str_repeat('a', 64)]),
+        new ConfigService(new InMemoryAppConfig()),
+        new FakeEventDispatcher(),
+        static fn (): string => $oversizedRawBody,
+        static fn (): int => 1700000000
+    );
+    assertProblemResponse(
+        $unconfiguredOversizedCtrl->receive(),
+        413,
+        'payload_too_large',
+        'WebhookController returns HTTP 413 payload_too_large before empty-secret 401 check on oversized body',
+        [],
+        'Payload Too Large'
+    );
+
+    // Oversized Content-Length header also returns HTTP 413 before empty-secret check
+    $oversizedClCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['Content-Length' => (string) (WebhookController::MAX_BODY_BYTES + 1)]),
+        new ConfigService(new InMemoryAppConfig()),
+        new FakeEventDispatcher(),
+        static fn (): string => '{}',
+        static fn (): int => 1700000000
+    );
+    assertProblemResponse(
+        $oversizedClCtrl->receive(),
+        413,
+        'payload_too_large',
+        'WebhookController returns HTTP 413 payload_too_large on oversized Content-Length before empty-secret check',
+        [],
+        'Payload Too Large'
+    );
+
+    // ConfigService::saveSettings atomically rejects conflicting api_key vs whsec_live_/whsec_test_ prefixes
+    $parityAppConfig = new InMemoryAppConfig();
+    $parityConfig = new ConfigService($parityAppConfig);
+    $parityConfig->saveSettings([
+        'api_key' => 'pk_test_nc_1',
+        'webhook_secret' => 'whsec_test_nc_1',
+    ]);
+    assertThrows(
+        fn () => $parityConfig->saveSettings([
+            'api_key' => 'pk_live_nc_conflict',
+            'project_id' => 'prj_should_not_persist',
+        ]),
+        InvalidArgumentException::class,
+        'ConfigService::saveSettings rejects live api_key against stored whsec_test_* secret'
+    );
+    assertTrue(
+        $parityConfig->getApiKey() === 'pk_test_nc_1' && $parityConfig->getProjectId() === '',
+        'ConfigService::saveSettings remains atomic on env prefix conflict'
+    );
+    assertThrows(
+        fn () => $parityConfig->saveSettings([
+            'api_key' => 'pk_live_nc_1',
+            'webhook_secret' => 'whsec_test_nc_2',
+        ]),
+        InvalidArgumentException::class,
+        'ConfigService::saveSettings rejects explicit pk_live_* + whsec_test_* pair'
+    );
+    $parityConfig->saveSettings([
+        'api_key' => 'pk_live_nc_1',
+        'webhook_secret' => 'whsec_live_nc_1',
+    ]);
+    assertTrue(
+        $parityConfig->getApiKey() === 'pk_live_nc_1' && $parityConfig->getWebhookSecret() === 'whsec_live_nc_1',
+        'ConfigService::saveSettings accepts matching pk_live_* + whsec_live_* pair'
+    );
+
+    // WebhookController enforces strict boolean data.is_test and api_key/whsec_* parity strictly before dispatchTyped()
+    $envDispatcher = new FakeEventDispatcher();
+    $liveSecret = 'whsec_live_nc_1';
+    $badEnvPayloads = [
+        'sandbox_bool' => '{"event_id":"evt_nc_env_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":true}}',
+        'missing_flag' => '{"event_id":"evt_nc_env_2","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_2"}}',
+        'null_flag' => '{"event_id":"evt_nc_env_3","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_3","is_test":null}}',
+        'string_flag' => '{"event_id":"evt_nc_env_4","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_4","is_test":"false"}}',
+        'int_flag' => '{"event_id":"evt_nc_env_5","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_5","is_test":0}}',
+    ];
+    foreach ($badEnvPayloads as $case => $badEnvBody) {
+        $badEnvSig = (new PaymosClient(webhookSecret: $liveSecret))->signWebhook($badEnvBody, 1700000000);
+        $badEnvCtrl = new WebhookController(
+            Application::APP_ID,
+            new FakeRequest([], ['X-Webhook-Signature' => $badEnvSig]),
+            $parityConfig,
+            $envDispatcher,
+            static fn (): string => $badEnvBody,
+            static fn (): int => 1700000000
+        );
+        assertProblemResponse(
+            $badEnvCtrl->receive(),
+            403,
+            'environment_mismatch',
+            "WebhookController rejects {$case} against live config with RFC 9457 403 environment_mismatch",
+            [$liveSecret, 'pk_live_nc_1'],
+            'Forbidden'
+        );
+    }
+    assertTrue($envDispatcher->dispatched === [], 'WebhookController never dispatches event on environment_mismatch');
+
+    // Pre-existing conflicting stored config (bypassing saveSettings) still fails closed at webhook runtime with 403
+    $conflictingStore = new InMemoryAppConfig();
+    $conflictingStore->setValueString(Application::APP_ID, ConfigService::KEY_API_KEY, 'pk_live_stored');
+    $conflictingStore->setValueString(Application::APP_ID, ConfigService::KEY_WEBHOOK_SECRET, 'whsec_test_stored');
+    $validLivePayload = '{"event_id":"evt_nc_env_6","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_6","is_test":false}}';
+    $conflictSig = (new PaymosClient(webhookSecret: 'whsec_test_stored'))->signWebhook($validLivePayload, 1700000000);
+    $conflictCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['X-Webhook-Signature' => $conflictSig]),
+        new ConfigService($conflictingStore),
+        $envDispatcher,
+        static fn (): string => $validLivePayload,
+        static fn (): int => 1700000000
+    );
+    assertProblemResponse(
+        $conflictCtrl->receive(),
+        403,
+        'environment_mismatch',
+        'WebhookController fails closed with 403 when stored api_key and webhook_secret prefixes conflict',
+        ['whsec_test_stored', 'pk_live_stored'],
+        'Forbidden'
+    );
+    assertTrue($envDispatcher->dispatched === [], 'WebhookController does not dispatch on conflicting stored credentials');
+
+    // Matching live webhook (pk_live_* + whsec_live_* + is_test:false) succeeds -> 200 and dispatches event
+    $okLiveSig = (new PaymosClient(webhookSecret: $liveSecret))->signWebhook($validLivePayload, 1700000000);
+    $okLiveCtrl = new WebhookController(
+        Application::APP_ID,
+        new FakeRequest([], ['X-Webhook-Signature' => $okLiveSig]),
+        $parityConfig,
+        $envDispatcher,
+        static fn (): string => $validLivePayload,
+        static fn (): int => 1700000000
+    );
+    assertTrue(
+        $okLiveCtrl->receive()->getStatus() === 200 && count($envDispatcher->dispatched) === 1,
+        'WebhookController accepts matching live webhook (pk_live_* + whsec_live_* + is_test=false)'
+    );
+
     echo "\nResults: {$passed} passed, {$failed} failed\n";
     exit($failed === 0 ? 0 : 1);
 }

@@ -2,6 +2,12 @@
 
 All notable changes to `paymos_payments` (Paymos Crypto Payments for Nextcloud) are documented in this file.
 
+## [Unreleased]
+
+## [1.0.3] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+
 ## 1.0.2
 
 - Standardized all HTTP error responses across `InvoiceController`, `SettingsController`, and `WebhookController` to canonical Paymos RFC 9457 Problem Details (`application/problem+json; charset=utf-8` with `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`) via shared `OCA\PaymosPayments\Controller\ProblemResponse`.

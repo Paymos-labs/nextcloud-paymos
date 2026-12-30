@@ -28,6 +28,9 @@ use stdClass;
  */
 class WebhookController extends Controller
 {
+    /** Maximum accepted incoming webhook body size (256 KiB). */
+    public const MAX_BODY_BYTES = PaymosClient::MAX_WEBHOOK_BODY_BYTES;
+
     public function __construct(
         string $appName,
         IRequest $request,
@@ -44,6 +47,31 @@ class WebhookController extends Controller
     #[NoCSRFRequired]
     public function receive(): DataResponse
     {
+        // Bound payload size BEFORE checking webhookSecret configuration to prevent memory DoS
+        // and preserve zero secret-presence oracle even on unconfigured installations.
+        $contentLength = trim($this->request->getHeader('Content-Length'));
+        if ($contentLength !== '' && ctype_digit($contentLength)) {
+            $parsedLength = filter_var($contentLength, FILTER_VALIDATE_INT, [
+                'options' => ['min_range' => 0, 'max_range' => self::MAX_BODY_BYTES],
+            ]);
+            if ($parsedLength === false) {
+                return $this->payloadTooLargeResponse();
+            }
+        }
+
+        // Read exact raw bytes bounded to MAX_BODY_BYTES prior to any JSON parsing or secret checks.
+        if ($this->rawBodyReader !== null) {
+            $rawBody = (string) ($this->rawBodyReader)();
+            if (strlen($rawBody) > self::MAX_BODY_BYTES) {
+                return $this->payloadTooLargeResponse();
+            }
+        } else {
+            $rawBody = self::readBoundedStream('php://input', self::MAX_BODY_BYTES);
+            if ($rawBody === null) {
+                return $this->payloadTooLargeResponse();
+            }
+        }
+
         $webhookSecret = $this->configService->getWebhookSecret();
         if ($webhookSecret === '') {
             $this->logger?->warning('Paymos webhook rejected: webhook verification is not configured', [
@@ -53,11 +81,6 @@ class WebhookController extends Controller
 
             return $this->invalidSignatureResponse();
         }
-
-        // Read exact raw bytes prior to any JSON parsing.
-        $rawBody = $this->rawBodyReader !== null
-            ? (string) ($this->rawBodyReader)()
-            : (string) file_get_contents('php://input');
 
         // Only accept the canonical X-Webhook-Signature header.
         $signatureHeader = trim($this->request->getHeader('X-Webhook-Signature'));
@@ -129,6 +152,23 @@ class WebhookController extends Controller
             );
         }
 
+        // Enforce environment parity (api_key vs whsec_live_/whsec_test_ + strict boolean data.is_test)
+        // strictly BEFORE dispatching WebhookReceivedEvent to downstream apps.
+        $apiKey = $this->configService->getApiKey();
+        if (!PaymosClient::isWebhookEnvironmentValid($decoded, $apiKey, $webhookSecret)) {
+            $this->logger?->warning('Paymos webhook rejected: environment mismatch', [
+                'app' => $this->appName,
+                'status' => Http::STATUS_FORBIDDEN,
+            ]);
+
+            return ProblemResponse::create(
+                Http::STATUS_FORBIDDEN,
+                'environment_mismatch',
+                ProblemResponse::titleForStatus(Http::STATUS_FORBIDDEN),
+                'Webhook payload environment does not match configured Paymos environment.'
+            );
+        }
+
         $event = new WebhookReceivedEvent(
             $eventId,
             $eventType,
@@ -145,6 +185,52 @@ class WebhookController extends Controller
             'event_id' => $eventId,
             'event_type' => $eventType,
         ], Http::STATUS_OK);
+    }
+
+    /**
+     * Read an input stream bounded to $maxBytes without buffering unbounded payloads.
+     * Returns null when the stream exceeds $maxBytes.
+     */
+    public static function readBoundedStream(
+        string $uri = 'php://input',
+        int $maxBytes = self::MAX_BODY_BYTES
+    ): ?string {
+        $fh = @fopen($uri, 'rb');
+        if ($fh === false) {
+            return '';
+        }
+
+        try {
+            $buffer = '';
+            $limit = max(0, $maxBytes) + 1;
+            $bytesRead = 0;
+
+            while (!feof($fh) && $bytesRead < $limit) {
+                $chunk = fread($fh, min(8192, $limit - $bytesRead));
+                if ($chunk === false || $chunk === '') {
+                    break;
+                }
+                $buffer .= $chunk;
+                $bytesRead += strlen($chunk);
+            }
+
+            return $bytesRead > $maxBytes ? null : $buffer;
+        } finally {
+            fclose($fh);
+        }
+    }
+
+    /**
+     * Uniform 413 response when raw request body exceeds MAX_BODY_BYTES.
+     */
+    private function payloadTooLargeResponse(): DataResponse
+    {
+        return ProblemResponse::create(
+            413,
+            'payload_too_large',
+            ProblemResponse::titleForStatus(413),
+            'Webhook payload exceeds maximum permitted size.'
+        );
     }
 
     /**
